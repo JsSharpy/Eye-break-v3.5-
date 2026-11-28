@@ -121,8 +121,8 @@ jobs:
           import android.os.Bundle
           import android.widget.Button
           import android.widget.LinearLayout
-          import android.widget.RadioButton
-          import android.widget.RadioGroup
+          import android.widget.CheckBox
+          import android.widget.Toast
           import android.widget.TextView
           import androidx.activity.ComponentActivity
           import androidx.activity.result.contract.ActivityResultContracts
@@ -159,30 +159,34 @@ jobs:
                       textSize = 26f
                   })
                   root.addView(TextView(this).apply {
-                      text = "Alert style"
+                      text = "Alerts (turn on one or more)"
                       textSize = 16f
                       setPadding(0, pad, 0, pad / 2)
                   })
 
                   val options = listOf(
-                      Prefs.VIBRATE to "Vibrate only",
+                      Prefs.VIBRATE to "Vibrate",
                       Prefs.DING to "Ding sound",
                       Prefs.VOICE to "Voice"
                   )
-                  val current = Prefs.mode(this)
-                  val group = RadioGroup(this)
-                  options.forEachIndexed { i, (mode, label) ->
-                      group.addView(RadioButton(this).apply {
-                          id = 1000 + i
+                  val boxes = options.map { (key, label) ->
+                      CheckBox(this).apply {
                           text = label
                           textSize = 18f
-                          isChecked = (mode == current)
-                      })
+                          isChecked = Prefs.on(this@MainActivity, key)
+                      }
                   }
-                  group.setOnCheckedChangeListener { _, checkedId ->
-                      Prefs.save(this, options[checkedId - 1000].first)
+                  boxes.forEach { box ->
+                      box.setOnCheckedChangeListener { _, _ ->
+                          if (boxes.none { it.isChecked }) {
+                              box.isChecked = true
+                              Toast.makeText(this, "Keep at least one alert on", Toast.LENGTH_SHORT).show()
+                          } else {
+                              Prefs.save(this, boxes[0].isChecked, boxes[1].isChecked, boxes[2].isChecked)
+                          }
+                      }
+                      root.addView(box)
                   }
-                  root.addView(group)
 
                   root.addView(Button(this).apply {
                       text = "Test alert"
@@ -232,16 +236,26 @@ jobs:
 
           object Prefs {
               const val FILE = "eyebreak"
-              const val KEY_MODE = "alert_mode"
+              const val LEGACY_MODE = "alert_mode"
               const val VIBRATE = "vibrate"
               const val DING = "ding"
               const val VOICE = "voice"
 
-              fun mode(ctx: Context): String =
-                  ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getString(KEY_MODE, VIBRATE) ?: VIBRATE
+              // Each alert type is its own on/off switch, so any combination works.
+              // Default: vibrate on. Also reads the old single-choice setting from earlier versions.
+              fun on(ctx: Context, key: String): Boolean {
+                  val p = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+                  if (p.contains(key)) return p.getBoolean(key, false)
+                  if (p.contains(VIBRATE) || p.contains(DING) || p.contains(VOICE)) return false
+                  return (p.getString(LEGACY_MODE, VIBRATE) ?: VIBRATE) == key
+              }
 
-              fun save(ctx: Context, mode: String) {
-                  ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit().putString(KEY_MODE, mode).apply()
+              fun save(ctx: Context, vibrate: Boolean, ding: Boolean, voice: Boolean) {
+                  ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
+                      .putBoolean(VIBRATE, vibrate)
+                      .putBoolean(DING, ding)
+                      .putBoolean(VOICE, voice)
+                      .apply()
               }
           }
 
@@ -362,21 +376,23 @@ jobs:
 
               // Plays the alert for the current setting: vibrate only, ding, or voice.
               private fun alert(kind: Int, remaining: Int = 0) {
-                  when (Prefs.mode(this)) {
-                      Prefs.DING -> ding(patternFor(kind))
-                      Prefs.VOICE -> {
-                          val text = when (kind) {
-                              WARN -> "Get ready. Close your eyes in five seconds."
-                              CLOSE -> "Close your eyes now."
-                              END -> "Break over."
-                              TICK -> remaining.toString()
-                              else -> null
-                          }
-                          if (text != null) {
-                              if (!speak(text)) ding(patternFor(kind)) // voice engine not ready: fall back to ding
-                          }
+                  var vib = Prefs.on(this, Prefs.VIBRATE)
+                  val dng = Prefs.on(this, Prefs.DING)
+                  val vc = Prefs.on(this, Prefs.VOICE)
+                  if (!vib && !dng && !vc) vib = true
+
+                  if (vib) buzzFor(kind)
+                  if (dng) ding(patternFor(kind))
+                  if (vc) {
+                      val text = when (kind) {
+                          WARN -> "Get ready. Close your eyes in five seconds."
+                          CLOSE -> "Close your eyes now."
+                          END -> "Break over."
+                          TICK -> remaining.toString()
+                          else -> null
                       }
-                      else -> buzzFor(kind)
+                      // voice engine not ready: fall back to a ding unless one already plays
+                      if (text != null && !speak(text) && !dng) ding(patternFor(kind))
                   }
               }
 
@@ -479,7 +495,7 @@ jobs:
               override fun onBind(intent: Intent?): IBinder? = null
 
               companion object {
-                  const val ID=1
+                  const val ID = 1
                   const val QUIET = "eye_quiet"
                   const val ALERT = "eye_alert3"
                   const val WORK_MS = 20 * 60 * 1000L
