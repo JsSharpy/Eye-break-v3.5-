@@ -1,0 +1,519 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate Android project
+        run: |
+          mkdir -p work/app/src/main/java/com/eyebreak
+          cd work
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "EyeBreak"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.eyebreak"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.eyebreak"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.activity:activity-ktx:1.9.0")
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.VIBRATE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.TTS_SERVICE" />
+                  </intent>
+              </queries>
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@android:drawable/ic_menu_view"
+                  android:label="Eye Break"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".EyeService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="Eye break countdown timer shown in the notification bar" />
+                  </service>
+
+                  <receiver
+                      android:name=".BootReceiver"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/eyebreak/MainActivity.kt <<'EOF'
+          package com.eyebreak
+
+          import android.Manifest
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.RadioButton
+          import android.widget.RadioGroup
+          import android.widget.TextView
+          import androidx.activity.ComponentActivity
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.core.content.ContextCompat
+
+          class MainActivity : ComponentActivity() {
+
+              private val askNotifications =
+                  registerForActivityResult(ActivityResultContracts.RequestPermission()) { startTimer() }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  buildUi()
+                  if (Build.VERSION.SDK_INT >= 33 &&
+                      ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                      != PackageManager.PERMISSION_GRANTED
+                  ) {
+                      askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+                  } else {
+                      startTimer()
+                  }
+              }
+
+              private fun buildUi() {
+                  val pad = (20 * resources.displayMetrics.density).toInt()
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(pad, pad * 2, pad, pad)
+                  }
+
+                  root.addView(TextView(this).apply {
+                      text = "Eye Break"
+                      textSize = 26f
+                  })
+                  root.addView(TextView(this).apply {
+                      text = "Alert style"
+                      textSize = 16f
+                      setPadding(0, pad, 0, pad / 2)
+                  })
+
+                  val options = listOf(
+                      Prefs.VIBRATE to "Vibrate only",
+                      Prefs.DING to "Ding sound",
+                      Prefs.VOICE to "Voice"
+                  )
+                  val current = Prefs.mode(this)
+                  val group = RadioGroup(this)
+                  options.forEachIndexed { i, (mode, label) ->
+                      group.addView(RadioButton(this).apply {
+                          id = 1000 + i
+                          text = label
+                          textSize = 18f
+                          isChecked = (mode == current)
+                      })
+                  }
+                  group.setOnCheckedChangeListener { _, checkedId ->
+                      Prefs.save(this, options[checkedId - 1000].first)
+                  }
+                  root.addView(group)
+
+                  root.addView(Button(this).apply {
+                      text = "Test alert"
+                      setOnClickListener {
+                          ContextCompat.startForegroundService(
+                              this@MainActivity,
+                              Intent(this@MainActivity, EyeService::class.java).setAction(EyeService.ACTION_TEST)
+                          )
+                      }
+                  })
+
+                  setContentView(root)
+              }
+
+              private fun startTimer() {
+                  ContextCompat.startForegroundService(this, Intent(this, EyeService::class.java))
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/eyebreak/EyeService.kt <<'EOF'
+          package com.eyebreak
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.content.pm.ServiceInfo
+          import android.media.AudioAttributes
+          import android.media.AudioManager
+          import android.media.ToneGenerator
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.VibrationEffect
+          import android.os.Vibrator
+          import android.os.VibratorManager
+          import android.speech.tts.TextToSpeech
+          import androidx.core.app.NotificationCompat
+          import androidx.core.app.ServiceCompat
+          import androidx.core.content.ContextCompat
+          import java.util.Locale
+
+          object Prefs {
+              const val FILE = "eyebreak"
+              const val KEY_MODE = "alert_mode"
+              const val VIBRATE = "vibrate"
+              const val DING = "ding"
+              const val VOICE = "voice"
+
+              fun mode(ctx: Context): String =
+                  ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getString(KEY_MODE, VIBRATE) ?: VIBRATE
+
+              fun save(ctx: Context, mode: String) {
+                  ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit().putString(KEY_MODE, mode).apply()
+              }
+          }
+
+          class EyeService : Service() {
+
+              private val handler = Handler(Looper.getMainLooper())
+              private val cleanup = Handler(Looper.getMainLooper())
+              private lateinit var nm: NotificationManager
+              private lateinit var vibrator: Vibrator
+              private var tts: TextToSpeech? = null
+              private var ttsReady = false
+
+              private val warnPattern: LongArray =
+                  longArrayOf(0) + (1..9).flatMap { listOf(90L, 70L, 90L, 260L) }.toLongArray()
+              private val closePattern = longArrayOf(0, 400, 150, 400)
+              private val tickPattern = longArrayOf(0, 120)
+              private val endPattern = longArrayOf(0, 1000)
+
+              private val screenReceiver = object : BroadcastReceiver() {
+                  override fun onReceive(context: Context, intent: Intent) {
+                      when (intent.action) {
+                          Intent.ACTION_USER_PRESENT, Intent.ACTION_SCREEN_ON -> startCycle(fromBreak = false)
+                          Intent.ACTION_SCREEN_OFF -> pauseCycle()
+                      }
+                  }
+              }
+
+              override fun onCreate() {
+                  super.onCreate()
+                  nm = getSystemService(NotificationManager::class.java)
+                  vibrator = if (Build.VERSION.SDK_INT >= 31) {
+                      getSystemService(VibratorManager::class.java).defaultVibrator
+                  } else {
+                      getSystemService(Vibrator::class.java)
+                  }
+
+                  tts = TextToSpeech(this) { status ->
+                      if (status == TextToSpeech.SUCCESS) {
+                          tts?.setAudioAttributes(
+                              AudioAttributes.Builder()
+                                  .setUsage(AudioAttributes.USAGE_ALARM)
+                                  .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                  .build()
+                          )
+                          tts?.language = Locale.getDefault()
+                          ttsReady = true
+                      }
+                  }
+
+                  nm.createNotificationChannel(
+                      NotificationChannel(QUIET, "Eye timer", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  nm.createNotificationChannel(
+                      NotificationChannel(ALERT, "Eye break alerts", NotificationManager.IMPORTANCE_HIGH).apply {
+                          enableVibration(false)
+                          setSound(null, null)
+                      }
+                  )
+
+                  val first = build(QUIET, "Eye break timer", "Starting...", null)
+                  ServiceCompat.startForeground(
+                      this, ID, first,
+                      if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
+                  )
+
+                  val filter = IntentFilter().apply {
+                      addAction(Intent.ACTION_USER_PRESENT)
+                      addAction(Intent.ACTION_SCREEN_OFF)
+                      addAction(Intent.ACTION_SCREEN_ON)
+                  }
+                  ContextCompat.registerReceiver(this, screenReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+
+                  startCycle(fromBreak = false)
+              }
+
+              private fun buzz(pattern: LongArray) {
+                  val effect = VibrationEffect.createWaveform(pattern, -1)
+                  val attrs = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build()
+                  @Suppress("DEPRECATION")
+                  vibrator.vibrate(effect, attrs)
+              }
+
+              private var activeTone: ToneGenerator? = null
+
+              // Plays a beep for every "on" part of a vibration pattern, with the same timing.
+              private fun ding(pattern: LongArray) {
+                  stopDing()
+                  try {
+                      val tg = ToneGenerator(AudioManager.STREAM_ALARM, 100)
+                      activeTone = tg
+                      var t = pattern[0]
+                      var i = 1
+                      while (i < pattern.size) {
+                          val on = pattern[i].toInt()
+                          cleanup.postDelayed({ tg.startTone(ToneGenerator.TONE_PROP_BEEP, on) }, t)
+                          t += pattern[i]
+                          if (i + 1 < pattern.size) t += pattern[i + 1]
+                          i += 2
+                      }
+                      cleanup.postDelayed({ stopDing() }, t + 200L)
+                  } catch (e: RuntimeException) {
+                      // ToneGenerator can fail to initialise on some devices; ignore
+                  }
+              }
+
+              private fun stopDing() {
+                  cleanup.removeCallbacksAndMessages(null)
+                  activeTone?.release()
+                  activeTone = null
+              }
+
+              private fun speak(text: String): Boolean {
+                  val engine = tts
+                  if (!ttsReady || engine == null) return false
+                  engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "eye")
+                  return true
+              }
+
+              // Plays the alert for the current setting: vibrate only, ding, or voice.
+              private fun alert(kind: Int, remaining: Int = 0) {
+                  when (Prefs.mode(this)) {
+                      Prefs.DING -> ding(patternFor(kind))
+                      Prefs.VOICE -> {
+                          val text = when (kind) {
+                              WARN -> "Get ready. Close your eyes in five seconds."
+                              CLOSE -> "Close your eyes now."
+                              END -> "Break over."
+                              TICK -> remaining.toString()
+                              else -> null
+                          }
+                          if (text != null) {
+                              if (!speak(text)) ding(patternFor(kind)) // voice engine not ready: fall back to ding
+                          }
+                      }
+                      else -> buzzFor(kind)
+                  }
+              }
+
+              private fun buzzFor(kind: Int) = when (kind) {
+                  WARN -> buzz(warnPattern)
+                  CLOSE -> buzz(closePattern)
+                  TICK -> buzz(tickPattern)
+                  else -> buzz(endPattern)
+              }
+
+              private fun patternFor(kind: Int): LongArray = when (kind) {
+                  WARN -> warnPattern
+                  CLOSE -> closePattern
+                  TICK -> tickPattern
+                  else -> endPattern
+              }
+
+              private fun startCycle(fromBreak: Boolean) {
+                  handler.removeCallbacksAndMessages(null)
+                  if (!fromBreak) vibrator.cancel()
+                  val end = System.currentTimeMillis() + WORK_MS
+
+                  if (fromBreak) {
+                      show(ALERT, "Break over", "Next eye break in 20 min", end)
+                  } else {
+                      show(QUIET, "Next eye break", "Keep going, break in 20 min", end)
+                  }
+
+                  handler.postDelayed({
+                      show(ALERT, "Get ready: close your eyes", "or look 20 meters away", end)
+                      alert(WARN)
+                  }, WORK_MS - WARN_MS)
+
+                  handler.postDelayed({ startBreak() }, WORK_MS)
+              }
+
+              private fun startBreak() {
+                  val end = System.currentTimeMillis() + BREAK_MS
+                  show(ALERT, "Close your eyes now", "or look 20 meters away", end)
+                  alert(CLOSE)
+                  for (s in 16..19) {
+                      handler.postDelayed({ alert(TICK, 20 - s) }, s * 1000L)
+                  }
+                  handler.postDelayed({
+                      alert(END)
+                      startCycle(fromBreak = true)
+                  }, BREAK_MS)
+              }
+
+              private fun pauseCycle() {
+                  handler.removeCallbacksAndMessages(null)
+                  vibrator.cancel()
+                  tts?.stop()
+                  stopDing()
+                  show(QUIET, "Eye break timer", "Paused. Restarts when you unlock.", null)
+              }
+
+              private fun show(channel: String, title: String, text: String, endAt: Long?) {
+                  nm.notify(ID, build(channel, title, text, endAt))
+              }
+
+              private fun build(channel: String, title: String, text: String, endAt: Long?): Notification {
+                  val b = NotificationCompat.Builder(this, channel)
+                      .setSmallIcon(android.R.drawable.ic_menu_view)
+                      .setContentTitle(title)
+                      .setContentText(text)
+                      .setOngoing(true)
+                      .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                      .setCategory(NotificationCompat.CATEGORY_STOPWATCH)
+                      .setPriority(
+                          if (channel == ALERT) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_LOW
+                      )
+                  if (endAt != null) {
+                      b.setShowWhen(true)
+                          .setWhen(endAt)
+                          .setUsesChronometer(true)
+                          .setChronometerCountDown(true)
+                  }
+                  return b.build()
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_TEST) {
+                      // Preview the chosen alert without restarting the timer
+                      alert(WARN)
+                      return START_STICKY
+                  }
+                  startCycle(fromBreak = false)
+                  return START_STICKY
+              }
+
+              override fun onDestroy() {
+                  handler.removeCallbacksAndMessages(null)
+                  stopDing()
+                  tts?.shutdown()
+                  unregisterReceiver(screenReceiver)
+                  super.onDestroy()
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              companion object {
+                  const val ID=1
+                  const val QUIET = "eye_quiet"
+                  const val ALERT = "eye_alert3"
+                  const val WORK_MS = 20 * 60 * 1000L
+                  const val WARN_MS = 5 * 1000L
+                  const val BREAK_MS = 20 * 1000L
+                  const val ACTION_TEST = "com.eyebreak.TEST"
+
+                  const val WARN = 0
+                  const val CLOSE = 1
+                  const val TICK = 2
+                  const val END = 3
+              }
+          }
+
+          class BootReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
+                      ContextCompat.startForegroundService(context, Intent(context, EyeService::class.java))
+                  }
+              }
+          }
+          EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Build
+        working-directory: work
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EyeBreak-APK
+          path: work/app/build/outputs/apk/debug/app-debug.apk
+          
